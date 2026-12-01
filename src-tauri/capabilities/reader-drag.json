@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "reader-drag-only",
+  "description": "Retired: the reader page gets no IPC permission. Top-strip dragging is implemented by the native window layer, not by a remote IPC command.",
+  "windows": [],
+  "permissions": []
+}

@@ -1,0 +1,16 @@
+# Build output
+node_modules/
+target/
+dist/
+*.log
+
+# Local settings / evidence that must never be committed
+.evidence/
+*.local
+config.json
+config.backup.json
+config.corrupt-*.json
+
+# OS noise
+Thumbs.db
+.DS_Store

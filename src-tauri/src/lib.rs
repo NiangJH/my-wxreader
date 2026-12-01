@@ -1,0 +1,757 @@
+mod config;
+mod fonts;
+mod geometry;
+mod hotkeys;
+mod window_control;
+mod window_units;
+
+use config::{ReadingSettings, Settings, Store, CONFIG_VERSION, PRODUCT_VERSION};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_notification::NotificationExt;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+pub struct HotkeyTracker {
+    /// Set when a press is accepted; cleared by the polling thread once the
+    /// physical key is up, so a held key (auto-repeat) toggles only once.
+    pub latched: [AtomicBool; 3],
+    pub vks: [AtomicU32; 3],
+}
+
+impl Default for HotkeyTracker {
+    fn default() -> Self {
+        Self {
+            latched: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
+            vks: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+        }
+    }
+}
+
+pub struct AppState {
+    pub store: Store,
+    pub settings: Mutex<Settings>,
+    pub boss_hidden: Mutex<Option<Vec<String>>>,
+    pub pressed: Mutex<HashSet<String>>,
+    pub last_geometry_save: Mutex<Instant>,
+    pub warnings: Mutex<Vec<String>>,
+    pub tracker: Arc<HotkeyTracker>,
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    settings: Settings,
+    config_path: String,
+    data_dir: String,
+    product_version: String,
+    warnings: Vec<String>,
+    fonts_fallback: String,
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SaveOutcome {
+    ok: bool,
+    errors: Vec<String>,
+    settings: Settings,
+    config_path: String,
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    if app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .is_err()
+    {
+        app.state::<AppState>()
+            .store
+            .log(&format!("notification failed: {title} - {body}"));
+    }
+}
+
+fn hide_all(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut visible: Vec<String> = Vec::new();
+    for (label, window) in app.webview_windows() {
+        if window.is_visible().unwrap_or(false) {
+            visible.push(label.clone());
+            let _ = window.hide();
+        }
+    }
+    if !visible.is_empty() {
+        *state.boss_hidden.lock().unwrap() = Some(visible);
+    }
+    state.store.log("hide_all");
+}
+
+fn show_restore(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let labels = state
+        .boss_hidden
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| vec!["main".to_string()]);
+    let mut shown_main = false;
+    for label in &labels {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.show();
+            if label == "main" {
+                shown_main = true;
+            }
+        }
+    }
+    if !shown_main {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.show();
+        }
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        geometry::ensure_visible(app);
+        let _ = main.set_focus();
+    }
+    state.store.log("show_restore");
+}
+
+pub(crate) fn toggle_all(app: &AppHandle) {
+    let any_visible = app
+        .webview_windows()
+        .values()
+        .any(|w| w.is_visible().unwrap_or(false));
+    if any_visible {
+        hide_all(app);
+    } else {
+        show_restore(app);
+    }
+}
+
+fn apply_reading(app: &AppHandle, reading: &ReadingSettings) {
+    let Some(main) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Ok(payload) = serde_json::to_string(reading) {
+        let js = format!("window.__WXREADER_APPLY__ && window.__WXREADER_APPLY__({payload});");
+        let _ = main.eval(&js);
+    }
+}
+
+fn apply_fixed(app: &AppHandle, fixed: bool) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.eval(format!(
+            "window.__WXREADER_SET_FIXED__ && window.__WXREADER_SET_FIXED__({fixed});"
+        ));
+    }
+}
+
+fn browser_args() -> Option<String> {
+    std::env::var("WXREADER_BROWSER_ARGS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn open_settings(app: &AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let mut builder =
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("my-wxreader 设置")
+            .inner_size(780.0, 900.0)
+            .min_inner_size(620.0, 560.0)
+            .resizable(true)
+            .center()
+            .visible(true);
+    if let Some(args) = browser_args() {
+        builder = builder.additional_browser_args(&args);
+    }
+    builder.build().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn create_main_window(app: &AppHandle, settings: &Settings) -> Result<WebviewWindow, String> {
+    let url = match std::env::var("WXREADER_START_URL") {
+        Ok(value) if value == "fixture" => WebviewUrl::App("fixture.html".into()),
+        Ok(value) if value.starts_with("http") => WebviewUrl::External(
+            value
+                .parse()
+                .map_err(|e| format!("WXREADER_START_URL 不合法：{e}"))?,
+        ),
+        _ => WebviewUrl::External(
+            "https://weread.qq.com/"
+                .parse()
+                .map_err(|e| format!("阅读页地址不合法：{e}"))?,
+        ),
+    };
+
+    let mut builder = WebviewWindowBuilder::new(app, "main", url.clone())
+        .title("微信读书")
+        .inner_size(settings.window.width, settings.window.height)
+        .min_inner_size(config::MIN_WINDOW_WIDTH, config::MIN_WINDOW_HEIGHT)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(false)
+        .skip_taskbar(false)
+        .visible(false);
+
+    // The page can be a failed navigation (WebView2's chrome-error page). Keep
+    // the configured target so the injected retry button can reload it without
+    // guessing from the error page URL.
+    let retry_target = match &url {
+        WebviewUrl::External(u) => u.to_string(),
+        WebviewUrl::App(path) => format!("http://tauri.localhost/{}", path.to_string_lossy()),
+        _ => "https://weread.qq.com/".to_string(),
+    };
+    let reading_json =
+        serde_json::to_string(&settings.reading).map_err(|e| format!("阅读设置序列化失败：{e}"))?;
+    let target_json =
+        serde_json::to_string(&retry_target).map_err(|e| format!("阅读页地址序列化失败：{e}"))?;
+    let init_script = format!(
+        "window.__WXREADER_INITIAL__ = {reading_json};\n\
+         window.__WXREADER_FIXED__ = {};\n\
+         window.__WXREADER_TARGET_URL__ = {target_json};\n{}",
+        if settings.window.fixed { "true" } else { "false" },
+        concat!(
+            include_str!("inject_core.js"),
+            "\n",
+            include_str!("inject_canvas.js"),
+            "\n",
+            include_str!("inject_tail.js")
+        )
+    );
+    builder = builder.initialization_script(&init_script);
+
+    if let (Some(x), Some(y)) = (settings.window.x, settings.window.y) {
+        builder = builder.position(x as f64, y as f64);
+    }
+    if let Some(args) = browser_args() {
+        builder = builder.additional_browser_args(&args);
+    }
+
+    let window = builder.build().map_err(|e| e.to_string())?;
+    window_control::set_fixed(settings.window.fixed);
+    match window.hwnd() {
+        Ok(hwnd) => {
+            if !window_control::install(hwnd.0 as isize) {
+                app.state::<AppState>()
+                    .store
+                    .log("native window subclass install failed");
+            }
+        }
+        Err(err) => app
+            .state::<AppState>()
+            .store
+            .log(&format!("native window handle unavailable: {err}")),
+    }
+    let handle = app.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            hide_all(&handle);
+        }
+        WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+            let fixed = handle
+                .state::<AppState>()
+                .settings
+                .lock()
+                .unwrap()
+                .window
+                .fixed;
+            if !fixed {
+                geometry::capture_geometry(&handle, false, false);
+            }
+        }
+        _ => {}
+    });
+    Ok(window)
+}
+
+fn create_tray(app: &AppHandle) -> Result<(), String> {
+    let show_i = MenuItem::with_id(app, "show", "显示阅读窗口 / 扫码登录", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let hide_i =
+        MenuItem::with_id(app, "hide", "隐藏", true, None::<&str>).map_err(|e| e.to_string())?;
+    let config_i = MenuItem::with_id(app, "config", "设置…", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let quit_i =
+        MenuItem::with_id(app, "quit", "退出", true, None::<&str>).map_err(|e| e.to_string())?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_i,
+            &hide_i,
+            &PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?,
+            &config_i,
+            &quit_i,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("my-wxreader");
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_restore(app),
+            "hide" => hide_all(app),
+            "config" => {
+                if let Err(err) = open_settings(app) {
+                    notify(app, "无法打开设置", &err);
+                }
+            }
+            "quit" => quit_app(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_restore(tray.app_handle());
+            }
+        })
+        .build(app)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn quit_app(app: &AppHandle) {
+    geometry::capture_geometry(app, true, true);
+    app.state::<AppState>().store.log("quit");
+    app.exit(0);
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> SettingsView {
+    let settings = state.settings.lock().unwrap().clone();
+    let warnings = state.warnings.lock().unwrap().clone();
+    SettingsView {
+        settings,
+        config_path: state.store.config_path().to_string_lossy().to_string(),
+        data_dir: state.store.dir().to_string_lossy().to_string(),
+        product_version: PRODUCT_VERSION.to_string(),
+        warnings,
+        fonts_fallback: fonts::fallback_family().to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_settings(
+    app: AppHandle,
+    state: State<AppState>,
+    mut settings: Settings,
+) -> Result<SaveOutcome, String> {
+    settings.version = CONFIG_VERSION;
+    settings.reading.font_family = settings.reading.font_family.trim().to_string();
+    let previous = state.settings.lock().unwrap().clone();
+    let mut errors = config::validate(&settings);
+    if previous.window.fixed && settings.window.fixed {
+        let geometry_changed = previous.window.x != settings.window.x
+            || previous.window.y != settings.window.y
+            || (previous.window.width - settings.window.width).abs() > 0.01
+            || (previous.window.height - settings.window.height).abs() > 0.01;
+        if geometry_changed {
+            errors.push(
+                "窗口已固定：位置和尺寸不可修改；请先解除固定，或使用恢复默认（固定时保留几何）"
+                    .to_string(),
+            );
+        }
+    }
+    if settings.window.fixed {
+        geometry::snapshot_geometry(&app, &mut settings.window);
+    }
+
+    if settings.reading.font_family != previous.reading.font_family
+        && !settings.reading.font_family.is_empty()
+        && !fonts::is_installed(&settings.reading.font_family)
+    {
+        errors.push(format!(
+            "本机未安装字体“{}”。已保留原字体“{}”（可用回退：{}）",
+            settings.reading.font_family,
+            previous.reading.font_family,
+            fonts::fallback_family()
+        ));
+    }
+
+    if !errors.is_empty() {
+        return Ok(SaveOutcome {
+            ok: false,
+            errors,
+            settings: previous,
+            config_path: state.store.config_path().to_string_lossy().to_string(),
+        });
+    }
+
+    if settings.shortcuts != previous.shortcuts {
+        if let Err(err) = hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts)) {
+            return Ok(SaveOutcome {
+                ok: false,
+                errors: vec![err],
+                settings: previous,
+                config_path: state.store.config_path().to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    if let Err(err) = state.store.save(&settings) {
+        if settings.shortcuts != previous.shortcuts {
+            let _ = hotkeys::register_hotkeys(&app, &previous.shortcuts, None);
+        }
+        return Err(format!("保存失败：{err}"));
+    }
+
+    *state.settings.lock().unwrap() = settings.clone();
+    window_control::set_fixed(settings.window.fixed);
+    apply_reading(&app, &settings.reading);
+    apply_fixed(&app, settings.window.fixed);
+    geometry::apply_window_size(&app, &settings.window);
+    state.store.log("settings saved");
+    Ok(SaveOutcome {
+        ok: true,
+        errors: Vec::new(),
+        settings,
+        config_path: state.store.config_path().to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome, String> {
+    let previous = state.settings.lock().unwrap().clone();
+    let mut settings = Settings::default();
+    if previous.window.fixed {
+        // D-V2-01: a fixed window keeps position/size/fixed; only the other
+        // settings return to defaults.  The reset path must not unlock or
+        // resize the window as a side effect.
+        settings.window = previous.window.clone();
+        geometry::snapshot_geometry(&app, &mut settings.window);
+        settings.window.fixed = true;
+    } else {
+        // Preserve the on-screen origin for the unfixed legacy R5-04 behavior;
+        // width/height return to defaults.
+        settings.window.x = previous.window.x;
+        settings.window.y = previous.window.y;
+    }
+
+    hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
+        .map_err(|e| format!("恢复默认失败：{e}"))?;
+    if let Err(err) = state.store.save(&settings) {
+        let _ = hotkeys::register_hotkeys(&app, &previous.shortcuts, None);
+        return Err(format!("恢复默认失败：{err}"));
+    }
+    *state.settings.lock().unwrap() = settings.clone();
+    window_control::set_fixed(settings.window.fixed);
+    apply_reading(&app, &settings.reading);
+    apply_fixed(&app, settings.window.fixed);
+    geometry::apply_window_size(&app, &settings.window);
+    geometry::ensure_visible(&app);
+    state.store.log("settings reset to defaults");
+    Ok(SaveOutcome {
+        ok: true,
+        errors: Vec::new(),
+        settings,
+        config_path: state.store.config_path().to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn close_settings(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.close();
+    }
+}
+
+#[tauri::command]
+fn quit_from_settings(app: AppHandle) {
+    quit_app(&app);
+}
+
+#[tauri::command]
+fn open_settings_command(app: AppHandle) -> Result<(), String> {
+    open_settings(&app)
+}
+
+#[tauri::command]
+fn installed_fonts() -> Vec<String> {
+    fonts::installed_font_list()
+}
+
+#[tauri::command]
+fn window_state(app: AppHandle) -> Result<serde_json::Value, String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let (x, y, width, height) =
+        geometry::current_window_rect(&main).ok_or_else(|| "window rect unavailable".to_string())?;
+    let fixed = app.state::<AppState>().settings.lock().unwrap().window.fixed;
+    let monitor = main
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            serde_json::json!({
+                "name": m.name(),
+                "x": m.position().x,
+                "y": m.position().y,
+                "width": m.size().width,
+                "height": m.size().height,
+                "workX": m.work_area().position.x,
+                "workY": m.work_area().position.y,
+                "workWidth": m.work_area().size.width,
+                "workHeight": m.work_area().size.height,
+                "scaleFactor": m.scale_factor(),
+            })
+        });
+    Ok(serde_json::json!({
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+        "fixed": fixed,
+        "nativeFixed": window_control::is_fixed(),
+        "monitor": monitor,
+    }))
+}
+
+fn run_selftest(app: AppHandle, out_path: PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let main = app.get_webview_window("main");
+        let settings = app.get_webview_window("settings");
+        let main_initial = main
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let settings_initial = settings
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let url = main
+            .as_ref()
+            .and_then(|w| w.url().ok())
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        let rect_before = main.as_ref().and_then(|w| {
+            let pos = w.outer_position().ok()?;
+            let size = w.outer_size().ok()?;
+            Some((pos.x, pos.y, size.width, size.height))
+        });
+
+        hide_all(&app);
+        std::thread::sleep(Duration::from_millis(500));
+        let main_hidden = !main
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(true);
+        let settings_hidden = !settings
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(true);
+
+        show_restore(&app);
+        std::thread::sleep(Duration::from_millis(500));
+        let main_shown = main
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let settings_shown = settings
+            .as_ref()
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let rect_after = main.as_ref().and_then(|w| {
+            let pos = w.outer_position().ok()?;
+            let size = w.outer_size().ok()?;
+            Some((pos.x, pos.y, size.width, size.height))
+        });
+
+        let state = app.state::<AppState>();
+        let config_path = state.store.config_path().to_string_lossy().to_string();
+        let config_exists = state.store.config_path().exists();
+        let warnings = state.warnings.lock().unwrap().clone();
+        let settings_snapshot = state.settings.lock().unwrap().clone();
+
+        let report = serde_json::json!({
+            "version": PRODUCT_VERSION,
+            "url": url,
+            "mainInitialVisible": main_initial,
+            "settingsInitialVisible": settings_initial,
+            "mainHiddenAfterHideAll": main_hidden,
+            "settingsHiddenAfterHideAll": settings_hidden,
+            "mainShownAfterRestore": main_shown,
+            "settingsShownAfterRestore": settings_shown,
+            "rectBefore": rect_before,
+            "rectAfter": rect_after,
+            "rectPreserved": rect_before == rect_after,
+            "configPath": config_path,
+            "configExists": config_exists,
+            "warnings": warnings,
+            "settings": settings_snapshot,
+            "hotkeysRegistered": !warnings.iter().any(|w| w.contains("快捷键")),
+        });
+        if let Ok(body) = serde_json::to_string_pretty(&report) {
+            let _ = std::fs::write(&out_path, body);
+        }
+        // Test-only hold: keeps the window around long enough for a CDP probe
+        // to inspect a failed-navigation banner or a live fixture.
+        if std::env::var("WXREADER_SELFTEST_HOLD").ok().as_deref() == Some("1") {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        app.exit(0);
+    });
+}
+
+pub fn run() {
+    let builder = tauri::Builder::default();
+    // The regression runner must coexist with a user's running trial instance.
+    // This is test-only and never enabled by the shipped shortcut.
+    let builder = if std::env::var("WXREADER_SKIP_SINGLE_INSTANCE").ok().as_deref() == Some("1") {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
+            // E1: a second launch keeps the current state. It must not create a
+            // window or reveal the reader.
+        }))
+    };
+    builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(hotkeys::on_shortcut)
+                .build(),
+        )
+        .setup(|app| {
+            let data_dir = match std::env::var_os("WXREADER_DATA_DIR") {
+                Some(value) => PathBuf::from(value),
+                None => app
+                    .path()
+                    .app_config_dir()
+                    .unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            let store = Store::new(data_dir);
+            let (mut settings, mut warnings) = store.load();
+            if !settings.reading.font_family.trim().is_empty()
+                && !fonts::is_installed(&settings.reading.font_family)
+            {
+                let fallback = fonts::fallback_family();
+                warnings.push(format!(
+                    "配置字体“{}”本机未安装，已回退为“{}”",
+                    settings.reading.font_family, fallback
+                ));
+                settings.reading.font_family = fallback.to_string();
+                if let Err(err) = store.save(&settings) {
+                    warnings.push(format!("回退字体后保存配置失败：{err}"));
+                }
+            }
+            let tracker = Arc::new(HotkeyTracker::default());
+            let state = AppState {
+                store,
+                settings: Mutex::new(settings.clone()),
+                boss_hidden: Mutex::new(None),
+                pressed: Mutex::new(HashSet::new()),
+                last_geometry_save: Mutex::new(Instant::now() - Duration::from_secs(5)),
+                warnings: Mutex::new(warnings.clone()),
+                tracker: tracker.clone(),
+            };
+            app.manage(state);
+
+            create_main_window(app.handle(), &settings)?;
+            geometry::ensure_visible(app.handle());
+            create_tray(app.handle())?;
+            if std::env::var("WXREADER_SHOW_ON_START").ok().as_deref() == Some("1") {
+                // Test-only opt-in; production startup stays tray-first/hidden.
+                show_restore(app.handle());
+            }
+
+            if let Err(err) = hotkeys::register_hotkeys(app.handle(), &settings.shortcuts, None) {
+                let defaults = config::ShortcutSettings::default();
+                let fallback = hotkeys::register_hotkeys(app.handle(), &defaults, None);
+                let body = match fallback {
+                    Ok(()) => format!("{err}；已临时使用默认快捷键"),
+                    Err(err2) => format!("{err}；默认快捷键也不可用：{err2}"),
+                };
+                app.state::<AppState>()
+                    .warnings
+                    .lock()
+                    .unwrap()
+                    .push(body.clone());
+                app.state::<AppState>().store.log(&body);
+                notify(app.handle(), "my-wxreader 快捷键不可用", &body);
+            }
+
+            let poll_tracker = tracker;
+            std::thread::spawn(move || loop {
+                for idx in 0..3 {
+                    let vk = poll_tracker.vks[idx].load(Ordering::Relaxed);
+                    if vk != 0 {
+                        let down = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+                        if !down {
+                            poll_tracker.latched[idx].store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            });
+
+            for warning in &warnings {
+                app.state::<AppState>().store.log(warning);
+            }
+            if !warnings.is_empty() {
+                notify(
+                    app.handle(),
+                    "my-wxreader 配置已安全恢复",
+                    &warnings.join("；"),
+                );
+            }
+
+            if std::env::var("WXREADER_OPEN_SETTINGS").ok().as_deref() == Some("1") {
+                let _ = open_settings(app.handle());
+            }
+
+            if std::env::var("WXREADER_SELFTEST").ok().as_deref() == Some("1") {
+                let _ = open_settings(app.handle());
+                let out = std::env::var("WXREADER_SELFTEST_OUT")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir().join("wxreader-selftest.json"));
+                run_selftest(app.handle().clone(), out);
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            save_settings,
+            reset_defaults,
+            close_settings,
+            quit_from_settings,
+            open_settings_command,
+            installed_fonts,
+            window_state
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running my-wxreader");
+}

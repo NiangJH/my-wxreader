@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>my-wxreader 设置</title>
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>my-wxreader 设置</h1>
+      <p class="sub" id="version-line">版本读取中…</p>
+    </div>
+    <div class="top-actions">
+      <span id="save-state" class="pill" aria-live="polite">就绪</span>
+      <button id="close-btn" class="ghost" type="button">关闭</button>
+    </div>
+  </header>
+
+  <div id="warning" class="warning" hidden></div>
+  <div id="errors" class="errors" hidden></div>
+
+  <main>
+    <section>
+      <h2>阅读样式</h2>
+      <p class="hint">设置即时应用到阅读窗口；无效值不会保存，原值继续生效。</p>
+      <p class="hint canvas-note">
+        阅读样式只作用于确认的阅读正文容器；登录、二维码、书架、插图不会被染色或透掉。
+        DOM 正文应用全部阅读样式；若官方使用 Canvas，字体、字号、文字色、背景、行高、字间距、内边距做尽力适配，
+        <strong>阅读区宽度受官方 Canvas 排版约束，需在真实正文中验证</strong>。保存成功不代表真实正文已生效。
+      </p>
+      <p class="hint layout-limit-hint">
+        <strong>窄窗排版保护：</strong>页面放不下当前阅读区宽度时，阅读页会暂停
+        <strong>字体、字号、行高、字间距、阅读区宽度、内边距</strong> 六项，保留官方排版；
+        文字颜色和背景仍保留。阅读页右侧会出现可收起的“排版”标签。该保护不是 R4 完整实现，选区/命中/翻页仍需真实页验收。
+      </p>
+      <div class="grid">
+        <label>字体 <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="fontFamily" list="font-list" type="text" autocomplete="off" spellcheck="false" />
+          <datalist id="font-list"></datalist>
+        </label>
+        <label>字号（px） <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="fontSize" type="number" min="10" max="48" step="1" />
+        </label>
+        <label>文字颜色
+          <input id="textColor" type="color" />
+        </label>
+        <label>背景颜色
+          <input id="backgroundColor" type="color" />
+        </label>
+        <label>背景透明度 <span class="value" id="backgroundOpacityValue"></span>
+          <input id="backgroundOpacity" type="range" min="0" max="100" step="1" />
+        </label>
+        <label>行高（Canvas 尽力适配） <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="lineHeight" type="number" min="1" max="3" step="0.05" />
+        </label>
+        <label>字间距（px，Canvas 尽力适配） <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="letterSpacing" type="number" min="0" max="8" step="0.1" />
+        </label>
+        <label>阅读区宽度（px，Canvas 以官方排版为准） <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="contentWidth" type="number" min="320" max="1600" step="10" />
+        </label>
+        <label>内边距（px，Canvas 尽力适配） <span class="layout-limit-badge">窄窗保护时暂停</span>
+          <input id="padding" type="number" min="0" max="160" step="1" />
+        </label>
+        <label class="check">
+          <input id="hideToolbar" type="checkbox" /> 隐藏阅读页常用工具栏（鼠标移到顶部可临时呼出）
+        </label>
+      </div>
+    </section>
+
+    <section>
+      <h2>窗口</h2>
+      <label class="check">
+        <input id="windowFixed" type="checkbox" /> 固定窗口（禁止本窗口移动/缩放，不改变置顶偏好）
+      </label>
+      <p class="hint" id="fixed-hint">未固定：可拖顶部小区域移动，拖四边/四角缩放。</p>
+      <div class="grid two">
+        <label>宽度（px）
+          <input id="windowWidth" type="number" min="320" max="2560" step="1" />
+        </label>
+        <label>高度（px）
+          <input id="windowHeight" type="number" min="240" max="1600" step="1" />
+        </label>
+      </div>
+      <p class="hint">窗口位置、尺寸和固定状态会随拖动/缩放自动保存，重启后恢复；固定时宽高不可编辑。</p>
+    </section>
+
+    <section>
+      <h2>快捷键</h2>
+      <p class="hint">点击“录制”后直接按下新组合；成功注册后立即生效，冲突时回滚并提示。</p>
+      <div class="shortcuts">
+        <label>老板键（隐藏/恢复所有本应用窗口）
+          <span class="shortcut-row">
+            <input id="bossShortcut" type="text" readonly />
+            <button type="button" data-record="bossShortcut">录制</button>
+          </span>
+        </label>
+        <label>下一页
+          <span class="shortcut-row">
+            <input id="nextPageShortcut" type="text" readonly />
+            <button type="button" data-record="nextPageShortcut">录制</button>
+          </span>
+        </label>
+        <label>上一页
+          <span class="shortcut-row">
+            <input id="prevPageShortcut" type="text" readonly />
+            <button type="button" data-record="prevPageShortcut">录制</button>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button id="save-btn" type="button" class="primary">保存并应用</button>
+      <button id="reset-btn" type="button">恢复默认</button>
+      <button id="quit-btn" type="button" class="danger">退出 my-wxreader</button>
+    </section>
+
+    <section class="about">
+      <h2>关于与许可</h2>
+      <p>
+        基于 <strong>Pake</strong>（MIT，Copyright (c) 2024 Tw93）与
+        <strong>WxReader-fish</strong> 的思路与部分代码；衍生修改 Copyright (c) 2026 NiangJH。
+        完整 MIT 许可证随源码与安装包提供。
+      </p>
+      <p class="mono" id="config-path"></p>
+      <p class="hint">
+        本客户端仅加载微信读书官方网页，使用账号已有权限；不提供付费绕过、书籍下载或账号后台，
+        不承诺避开任务管理器、监控或录屏。登录由本人扫码完成，不收集密码/验证码/登录态。
+      </p>
+    </section>
+  </main>
+
+  <script src="settings.js"></script>
+</body>
+</html>

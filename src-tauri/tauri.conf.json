@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "my-wxreader",
+  "version": "2.0.6",
+  "identifier": "com.niangjh.mywxreader",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "publisher": "NiangJH",
+    "copyright": "Copyright (c) 2024 Tw93; modifications Copyright (c) 2026 NiangJH",
+    "category": "Productivity",
+    "shortDescription": "低存在感的微信读书 Windows 桌面客户端",
+    "longDescription": "my-wxreader 是一个低存在感的微信读书 Windows 桌面客户端：默认驻留系统托盘，支持全局老板键快速隐藏，阅读样式与快捷键可在本地配置。仅加载微信读书官方网页，使用账号已有权限。",
+    "license": "MIT",
+    "resources": {
+      "WebView2Loader.dll": "WebView2Loader.dll",
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../README.md": "README.md",
+      "../BUILD.md": "BUILD.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
+}

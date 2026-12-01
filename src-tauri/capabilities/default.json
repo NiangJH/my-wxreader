@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-only",
+  "description": "Only the local settings window may call application commands. The remote reading page has no IPC capability.",
+  "windows": ["settings"],
+  "permissions": ["core:default"]
+}

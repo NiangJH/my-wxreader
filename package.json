@@ -1,0 +1,15 @@
+{
+  "name": "my-wxreader",
+  "version": "2.0.6",
+  "private": true,
+  "description": "Low-profile WeChat Reading desktop client for Windows",
+  "license": "MIT",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0"
+  }
+}
