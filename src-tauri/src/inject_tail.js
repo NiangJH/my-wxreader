@@ -69,15 +69,79 @@
     });
   }
 
+  // Pager buttons.  The forward list is unchanged.  The backward list keeps the
+  // historical class names; the current official reader renders the
+  // previous-page button with only the shared class `renderTarget_pager_button`
+  // and marks the next-page button by adding `renderTarget_pager_button_right`,
+  // so that signature is matched separately, with the next-page buttons
+  // excluded explicitly.
+  const FORWARD_PAGER_SELECTORS = [
+    '.renderTarget_pager_button_right',
+    '.readerFooter_button_next',
+    '.readerNavButton.next',
+    '.reader_pager_next',
+  ];
+  const BACKWARD_PAGER_SELECTORS = [
+    '.renderTarget_pager_button_left',
+    '.readerFooter_button_prev',
+    '.readerNavButton.prev',
+    '.reader_pager_prev',
+  ];
+
+  function isForwardPagerButton(el) {
+    try {
+      return FORWARD_PAGER_SELECTORS.some((selector) => el.matches(selector));
+    } catch (_) {
+      // Fail closed: a pager button that cannot be classified must not be
+      // clicked as "previous", or the next-page button could be hit instead.
+      return true;
+    }
+  }
+
+  function isButtonLike(el) {
+    if (!el || el.disabled) return false;
+    if (el.tagName === 'BUTTON') return true;
+    try {
+      return el.getAttribute('role') === 'button';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Current official signature: every pager button carries the shared class and
+  // only the next-page button carries `_right`.  Restrict the match to
+  // button-like elements and exclude the forward buttons by class - never by
+  // DOM order - so a page with either button order still turns backwards.
+  function findVisiblePreviousButton() {
+    try {
+      const els = document.querySelectorAll('.renderTarget_pager_button');
+      for (const el of els) {
+        if (!isButtonLike(el)) continue;
+        if (el.offsetParent === null) continue;
+        if (isForwardPagerButton(el)) continue;
+        return el;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   window.__WXREADER_PAGE__ = function (direction) {
     const forward = Number(direction) >= 0;
-    const selectors = forward
-      ? ['.renderTarget_pager_button_right', '.readerFooter_button_next', '.readerNavButton.next', '.reader_pager_next']
-      : ['.renderTarget_pager_button_left', '.readerFooter_button_prev', '.readerNavButton.prev', '.reader_pager_prev'];
+    const selectors = forward ? FORWARD_PAGER_SELECTORS : BACKWARD_PAGER_SELECTORS;
     for (const sel of selectors) {
       const el = findVisible(sel);
       if (el) {
         el.click();
+        return true;
+      }
+    }
+    // Only reached for the backward direction: the legacy selectors above did
+    // not match, so try the current official signature (shared class, no
+    // `_left`) before falling back to the ArrowLeft key event.
+    if (!forward) {
+      const previous = findVisiblePreviousButton();
+      if (previous) {
+        previous.click();
         return true;
       }
     }

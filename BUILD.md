@@ -1,4 +1,4 @@
-# 构建说明（my-wxreader 2.0.6 / Windows x64）
+# 构建说明（my-wxreader 2.0.7 / Windows x64）
 
 ## 前置环境
 
@@ -21,7 +21,7 @@ npm run build
 
 ```
 src-tauri/target/release/my-wxreader.exe
-src-tauri/target/release/bundle/nsis/my-wxreader_2.0.6_x64-setup.exe
+src-tauri/target/release/bundle/nsis/my-wxreader_2.0.7_x64-setup.exe
 ```
 
 只重新编译 Rust 部分：
@@ -29,6 +29,15 @@ src-tauri/target/release/bundle/nsis/my-wxreader_2.0.6_x64-setup.exe
 ```powershell
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
+
+## 测试
+
+```powershell
+npm install
+npm test
+```
+
+`npm test` 用 Node 内置 test runner + jsdom 运行注入脚本的翻页回归测试（`tests/page-turn.test.mjs`）：直接加载 `inject_core.js` + `inject_canvas.js` + `inject_tail.js` 这三个生产文件，验证上一页/下一页的选择器命中、点击目标、方向排除以及禁用/隐藏处理。它只能证明注入逻辑本身的匹配规则，**不代表真实微信读书页面已验证**；真实页面需要登录后手工验证。
 
 ## 使用 GNU 工具链构建
 
