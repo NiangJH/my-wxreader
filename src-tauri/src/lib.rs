@@ -596,11 +596,36 @@ fn save_settings(
     })
 }
 
+/// Test-only: substitute the shortcut values a reset would apply so the
+/// reset success path can be exercised on a machine where another instance
+/// already owns the real defaults.  Compiled out of release builds; the rest
+/// of the reset logic (topmost default, geometry/fixed preservation, disk
+/// write) stays exactly the same.
+#[cfg(debug_assertions)]
+fn apply_test_reset_shortcuts(shortcuts: &mut config::ShortcutSettings) {
+    let Ok(raw) = std::env::var("WXREADER_TEST_RESET_SHORTCUTS") else {
+        return;
+    };
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != 3 {
+        return;
+    }
+    shortcuts.boss = parts[0].to_string();
+    shortcuts.next_page = parts[1].to_string();
+    shortcuts.prev_page = parts[2].to_string();
+}
+
 /// Settings a reset would apply, before any native/window work.  Kept pure so
 /// the fixed/unfixed and topmost branches can be unit tested without an app
 /// handle; the caller still refreshes live geometry for the fixed branch.
 fn reset_target_settings(previous: &Settings) -> Settings {
     let mut settings = Settings::default();
+    #[cfg(debug_assertions)]
+    apply_test_reset_shortcuts(&mut settings.shortcuts);
     if previous.window.fixed {
         // D-V2-01: a fixed window keeps position/size/fixed; only the other
         // settings return to defaults.  The reset path must not unlock or
