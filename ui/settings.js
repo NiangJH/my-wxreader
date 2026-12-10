@@ -27,6 +27,7 @@
     fontSize: ['reading', 'fontSize'],
     textColor: ['reading', 'textColor'],
     backgroundColor: ['reading', 'backgroundColor'],
+    backgroundOpacity: ['reading', 'backgroundOpacity'],
     lineHeight: ['reading', 'lineHeight'],
     letterSpacing: ['reading', 'letterSpacing'],
     contentWidth: ['reading', 'contentWidth'],
@@ -91,6 +92,26 @@
     return /^#[0-9a-fA-F]{6}/.test(String(value)) ? String(value).slice(0, 7) : '#000000';
   }
 
+  // The stored field keeps its historical meaning: backgroundOpacity is the
+  // alpha of the optional background layer (1 = opaque).  The settings control
+  // is transparency, so the UI must invert it instead of silently redefining
+  // existing saved preferences.  alpha = 1 - transparency.
+  function clampPercent(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, n));
+  }
+
+  function transparencyPercent(opacity) {
+    const n = Number(opacity);
+    const alpha = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
+    return Math.round((1 - alpha) * 100);
+  }
+
+  function opacityFromTransparency(percent) {
+    return 1 - clampPercent(percent) / 100;
+  }
+
   function applyFixedUi(fixed) {
     const isFixed = !!fixed;
     $('windowWidth').disabled = isFixed;
@@ -112,8 +133,10 @@
     $('fontSize').value = r.fontSize;
     $('textColor').value = colorInputValue(r.textColor);
     $('backgroundColor').value = colorInputValue(r.backgroundColor);
-    $('backgroundOpacity').value = Math.round(r.backgroundOpacity * 100);
-    $('backgroundOpacityValue').textContent = Math.round(r.backgroundOpacity * 100) + '%';
+    // backgroundOpacity is stored as opacity (1 = opaque).  The control is
+    // labelled transparency, so show the inverse; 100% must mean alpha 0.
+    $('backgroundOpacity').value = transparencyPercent(r.backgroundOpacity);
+    $('backgroundOpacityValue').textContent = transparencyPercent(r.backgroundOpacity) + '%';
     $('lineHeight').value = r.lineHeight;
     $('letterSpacing').value = r.letterSpacing;
     $('contentWidth').value = r.contentWidth;
@@ -149,7 +172,7 @@
       case 'windowFixed':
         return el.checked;
       case 'backgroundOpacity':
-        return Number(el.value) / 100;
+        return opacityFromTransparency(el.value);
       default: {
         const n = Number(el.value);
         return Number.isFinite(n) ? n : null;
@@ -180,7 +203,7 @@
         applyFixedUi(current.settings.window.fixed);
         status('已保存');
         $('backgroundOpacityValue').textContent =
-          Math.round(current.settings.reading.backgroundOpacity * 100) + '%';
+          transparencyPercent(current.settings.reading.backgroundOpacity) + '%';
       } else if (outcome) {
         showErrors(outcome.errors || ['保存失败']);
         status('未保存', true);

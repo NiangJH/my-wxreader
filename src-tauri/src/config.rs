@@ -84,6 +84,9 @@ pub struct ReadingSettings {
     pub font_size: f64,
     pub text_color: String,
     pub background_color: String,
+    /// Stored as the background layer's alpha (1 = opaque), kept for backwards
+    /// compatibility. The settings control is labelled transparency and writes
+    /// 1 - transparency, so 100% transparency stores 0.0 here.
     pub background_opacity: f64,
     pub line_height: f64,
     pub letter_spacing: f64,
