@@ -164,7 +164,7 @@ where
 {
     if let Err(err) = unregister_all() {
         return Err(format!(
-            "快捷键切换失败：清理现有快捷键失败：{err}；未应用新快捷键"
+            "快捷键切换失败：清理现有快捷键失败：{err}；未应用新快捷键，原有快捷键可能已不完整，请手动核对"
         ));
     }
 
@@ -430,6 +430,10 @@ mod tests {
             "unexpected message: {error}"
         );
         assert!(error.contains("未应用新快捷键"), "unexpected message: {error}");
+        assert!(
+            error.contains("原有快捷键可能已不完整"),
+            "unexpected message: {error}"
+        );
         assert!(fake.registered.borrow().is_empty());
     }
 }
