@@ -533,10 +533,12 @@ fn save_settings(
 
     let shortcuts_changed = settings.shortcuts != previous.shortcuts;
     if shortcuts_changed {
-        // `register_hotkeys` already restores the previous shortcuts on failure.
+        // `register_hotkeys` reports whether the previous shortcuts were really
+        // restored; do not append an unconditional "rolled back" claim here.
         if let Err(err) =
             hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
         {
+            state.store.log(&format!("快捷键保存失败：{err}"));
             errors.push(err);
             if always_on_top_changed {
                 if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
@@ -594,16 +596,16 @@ fn save_settings(
     })
 }
 
-#[tauri::command]
-fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome, String> {
-    let previous = state.settings.lock().unwrap().clone();
+/// Settings a reset would apply, before any native/window work.  Kept pure so
+/// the fixed/unfixed and topmost branches can be unit tested without an app
+/// handle; the caller still refreshes live geometry for the fixed branch.
+fn reset_target_settings(previous: &Settings) -> Settings {
     let mut settings = Settings::default();
     if previous.window.fixed {
         // D-V2-01: a fixed window keeps position/size/fixed; only the other
         // settings return to defaults.  The reset path must not unlock or
         // resize the window as a side effect.
         settings.window = previous.window.clone();
-        geometry::snapshot_geometry(&app, &mut settings.window);
         settings.window.fixed = true;
         // Fixed keeps only position/size/fixed; topmost returns to the
         // documented default instead of inheriting the previous preference.
@@ -613,6 +615,16 @@ fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome,
         // width/height return to defaults.
         settings.window.x = previous.window.x;
         settings.window.y = previous.window.y;
+    }
+    settings
+}
+
+#[tauri::command]
+fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome, String> {
+    let previous = state.settings.lock().unwrap().clone();
+    let mut settings = reset_target_settings(&previous);
+    if previous.window.fixed {
+        geometry::snapshot_geometry(&app, &mut settings.window);
     }
 
     let config_path = state.store.config_path().to_string_lossy().to_string();
@@ -636,6 +648,7 @@ fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome,
     if let Err(err) =
         hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
     {
+        state.store.log(&format!("恢复默认快捷键失败：{err}"));
         errors.push(format!("恢复默认失败：{err}"));
         if always_on_top_changed {
             if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
@@ -998,4 +1011,50 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running my-wxreader");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_from_explicit_false_enables_topmost_and_keeps_unfixed_origin() {
+        let mut previous = Settings::default();
+        previous.window.always_on_top = false;
+        previous.window.fixed = false;
+        previous.window.x = Some(321);
+        previous.window.y = Some(123);
+        previous.window.width = 640.0;
+        previous.window.height = 900.0;
+        let defaults = Settings::default().window;
+
+        let target = reset_target_settings(&previous);
+
+        assert!(target.window.always_on_top);
+        assert!(!target.window.fixed);
+        assert_eq!(target.window.x, Some(321));
+        assert_eq!(target.window.y, Some(123));
+        assert_eq!(target.window.width, defaults.width);
+        assert_eq!(target.window.height, defaults.height);
+    }
+
+    #[test]
+    fn reset_in_fixed_branch_keeps_geometry_and_fixed_but_restores_topmost() {
+        let mut previous = Settings::default();
+        previous.window.always_on_top = false;
+        previous.window.fixed = true;
+        previous.window.x = Some(-20);
+        previous.window.y = Some(40);
+        previous.window.width = 700.0;
+        previous.window.height = 820.0;
+
+        let target = reset_target_settings(&previous);
+
+        assert!(target.window.always_on_top);
+        assert!(target.window.fixed);
+        assert_eq!(target.window.x, previous.window.x);
+        assert_eq!(target.window.y, previous.window.y);
+        assert_eq!(target.window.width, previous.window.width);
+        assert_eq!(target.window.height, previous.window.height);
+    }
 }
