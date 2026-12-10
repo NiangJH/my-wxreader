@@ -57,6 +57,9 @@ fn write_geometry(
         width: logical_width,
         height: logical_height,
         fixed: guard.window.fixed,
+        // Geometry capture must never rewrite the topmost preference; it is
+        // owned by the settings form and its native apply/rollback path.
+        always_on_top: guard.window.always_on_top,
     };
     if guard.window == candidate {
         return;
