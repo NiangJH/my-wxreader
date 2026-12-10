@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::PageLoadEvent;
 use tauri::{
     AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
@@ -122,10 +123,34 @@ fn show_restore(app: &AppHandle) {
             let _ = main.show();
         }
     }
+    let settings_visible = app
+        .get_webview_window("settings")
+        .map(|window| window.is_visible().unwrap_or(false))
+        .unwrap_or(false);
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.show();
+        // Hide/show must never silently drop the persisted topmost preference.
+        // Re-assert it from the live in-memory settings; a failure is logged and
+        // surfaced as a warning, never as a dialog that could reveal the page.
+        let always_on_top = state.settings.lock().unwrap().window.always_on_top;
+        if let Err(err) = apply_always_on_top(app, always_on_top) {
+            let message = format!("恢复窗口后重申置顶失败：{err}；{}", describe_native_always_on_top(app));
+            state.warnings.lock().unwrap().push(message.clone());
+            state.store.log(&message);
+        }
         geometry::ensure_visible(app);
-        let _ = main.set_focus();
+        if settings_visible {
+            // A boss-key restore brings back both windows; the settings window
+            // is temporarily topmost while open, so keeping it above and
+            // focusing it (instead of main) leaves it operable.
+            if let Some(settings) = app.get_webview_window("settings") {
+                let _ = settings.set_always_on_top(true);
+                let _ = settings.show();
+                let _ = settings.set_focus();
+            }
+        } else {
+            let _ = main.set_focus();
+        }
     }
     state.store.log("show_restore");
 }
@@ -160,6 +185,65 @@ fn apply_fixed(app: &AppHandle, fixed: bool) {
     }
 }
 
+/// Apply the persisted topmost preference to the reading window only.  The
+/// settings window has its own temporary (non-persisted) topmost state.
+fn apply_always_on_top(app: &AppHandle, always_on_top: bool) -> Result<(), String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "阅读窗口不可用，无法应用置顶设置".to_string())?;
+    main.set_always_on_top(always_on_top)
+        .map_err(|e| format!("窗口始终置顶设置失败：{e}"))
+}
+
+fn native_always_on_top(app: &AppHandle) -> Result<bool, String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "阅读窗口不可用".to_string())?;
+    main.is_always_on_top()
+        .map_err(|e| format!("无法读取窗口置顶状态：{e}"))
+}
+
+/// A failed `set_always_on_top` call is not proof that the native bit stayed
+/// put.  Read it back so the user-facing error states what is actually active.
+fn describe_native_always_on_top(app: &AppHandle) -> String {
+    match native_always_on_top(app) {
+        Ok(true) => "当前原生状态：已置顶".to_string(),
+        Ok(false) => "当前原生状态：未置顶".to_string(),
+        Err(err) => format!("当前原生状态不可得（{err}）"),
+    }
+}
+
+/// Push the live reading settings into a freshly loaded document.
+///
+/// `initialization_script` is built once when the window is created and keeps
+/// that startup snapshot; without this hook a refresh or document navigation
+/// would rebuild the injected state from stale values (for example the old
+/// background opacity) even though the config file already holds the new one.
+fn sync_reading_to_new_document(
+    window: &WebviewWindow,
+    reading: &ReadingSettings,
+) -> Result<(), String> {
+    let payload =
+        serde_json::to_string(reading).map_err(|e| format!("阅读设置序列化失败：{e}"))?;
+    let js = format!(
+        "window.__WXREADER_INITIAL__ = {payload};\n\
+         (function () {{\n\
+           var latest = {payload};\n\
+           var tries = 0;\n\
+           function applyLatest() {{\n\
+             if (window.__WXREADER_APPLY__) {{\n\
+               window.__WXREADER_APPLY__(latest);\n\
+               return;\n\
+             }}\n\
+             if (tries < 40) {{ tries += 1; window.setTimeout(applyLatest, 25); return; }}\n\
+             if (window.console) {{ window.console.warn('wxreader: reading settings sync hook unavailable'); }}\n\
+           }}\n\
+           applyLatest();\n\
+         }})();"
+    );
+    window.eval(&js).map_err(|e| e.to_string())
+}
+
 fn browser_args() -> Option<String> {
     std::env::var("WXREADER_BROWSER_ARGS")
         .ok()
@@ -168,6 +252,9 @@ fn browser_args() -> Option<String> {
 
 fn open_settings(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("settings") {
+        // Reuse must also guarantee the window is visible and operable above
+        // the (possibly topmost) reading window.
+        let _ = window.set_always_on_top(true);
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
@@ -179,6 +266,10 @@ fn open_settings(app: &AppHandle) -> Result<(), String> {
             .min_inner_size(620.0, 560.0)
             .resizable(true)
             .center()
+            // Temporary, non-persisted: only while this window is open, so it
+            // stays operable above a topmost reader.  The reader's own topmost
+            // state is left untouched.
+            .always_on_top(true)
             .visible(true);
     if let Some(args) = browser_args() {
         builder = builder.additional_browser_args(&args);
@@ -209,7 +300,7 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> Result<WebviewWin
         .decorations(false)
         .transparent(true)
         .shadow(false)
-        .always_on_top(false)
+        .always_on_top(settings.window.always_on_top)
         .skip_taskbar(false)
         .visible(false);
 
@@ -239,6 +330,24 @@ fn create_main_window(app: &AppHandle, settings: &Settings) -> Result<WebviewWin
         )
     );
     builder = builder.initialization_script(&init_script);
+
+    // Every *new document* (refresh, navigation) re-runs the initialization
+    // script above, which still carries the startup snapshot.  Re-apply the
+    // live AppState reading settings once the document has finished loading so
+    // the injected state (background alpha included) matches the saved config.
+    let load_handle = app.clone();
+    builder = builder.on_page_load(move |window, payload| {
+        if payload.event() != PageLoadEvent::Finished {
+            return;
+        }
+        let state = load_handle.state::<AppState>();
+        let reading = state.settings.lock().unwrap().reading.clone();
+        if let Err(err) = sync_reading_to_new_document(&window, &reading) {
+            state
+                .store
+                .log(&format!("reading settings sync failed: {err}"));
+        }
+    });
 
     if let (Some(x), Some(y)) = (settings.window.x, settings.window.y) {
         builder = builder.position(x as f64, y as f64);
@@ -407,11 +516,38 @@ fn save_settings(
         });
     }
 
-    if settings.shortcuts != previous.shortcuts {
-        if let Err(err) = hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts)) {
+    let always_on_top_changed = settings.window.always_on_top != previous.window.always_on_top;
+    // Native topmost is applied before the config is written: a rejected native
+    // call must not leave the file claiming a state the window does not have.
+    if always_on_top_changed {
+        if let Err(err) = apply_always_on_top(&app, settings.window.always_on_top) {
+            errors.push(format!("{err}；{}", describe_native_always_on_top(&app)));
             return Ok(SaveOutcome {
                 ok: false,
-                errors: vec![err],
+                errors,
+                settings: previous,
+                config_path: state.store.config_path().to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    let shortcuts_changed = settings.shortcuts != previous.shortcuts;
+    if shortcuts_changed {
+        // `register_hotkeys` already restores the previous shortcuts on failure.
+        if let Err(err) =
+            hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
+        {
+            errors.push(err);
+            if always_on_top_changed {
+                if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
+                    let note = format!("置顶回滚失败：{rollback}；{}", describe_native_always_on_top(&app));
+                    state.store.log(&note);
+                    errors.push(note);
+                }
+            }
+            return Ok(SaveOutcome {
+                ok: false,
+                errors,
                 settings: previous,
                 config_path: state.store.config_path().to_string_lossy().to_string(),
             });
@@ -419,10 +555,29 @@ fn save_settings(
     }
 
     if let Err(err) = state.store.save(&settings) {
-        if settings.shortcuts != previous.shortcuts {
-            let _ = hotkeys::register_hotkeys(&app, &previous.shortcuts, None);
+        errors.push(format!("保存失败：{err}"));
+        if shortcuts_changed {
+            if let Err(rollback) = hotkeys::register_hotkeys(&app, &previous.shortcuts, None) {
+                let note = format!("快捷键回滚失败：{rollback}");
+                state.store.log(&note);
+                errors.push(note);
+            }
         }
-        return Err(format!("保存失败：{err}"));
+        if always_on_top_changed {
+            if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
+                let note = format!("置顶回滚失败：{rollback}；{}", describe_native_always_on_top(&app));
+                state.store.log(&note);
+                errors.push(note);
+            }
+        }
+        // Disk and in-memory settings still hold the previous values; the UI
+        // must render those, not the attempted ones.
+        return Ok(SaveOutcome {
+            ok: false,
+            errors,
+            settings: previous,
+            config_path: state.store.config_path().to_string_lossy().to_string(),
+        });
     }
 
     *state.settings.lock().unwrap() = settings.clone();
@@ -450,6 +605,9 @@ fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome,
         settings.window = previous.window.clone();
         geometry::snapshot_geometry(&app, &mut settings.window);
         settings.window.fixed = true;
+        // Fixed keeps only position/size/fixed; topmost returns to the
+        // documented default instead of inheriting the previous preference.
+        settings.window.always_on_top = true;
     } else {
         // Preserve the on-screen origin for the unfixed legacy R5-04 behavior;
         // width/height return to defaults.
@@ -457,12 +615,71 @@ fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome,
         settings.window.y = previous.window.y;
     }
 
-    hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
-        .map_err(|e| format!("恢复默认失败：{e}"))?;
-    if let Err(err) = state.store.save(&settings) {
-        let _ = hotkeys::register_hotkeys(&app, &previous.shortcuts, None);
-        return Err(format!("恢复默认失败：{err}"));
+    let config_path = state.store.config_path().to_string_lossy().to_string();
+    let mut errors: Vec<String> = Vec::new();
+    let always_on_top_changed = settings.window.always_on_top != previous.window.always_on_top;
+    if always_on_top_changed {
+        if let Err(err) = apply_always_on_top(&app, settings.window.always_on_top) {
+            errors.push(format!(
+                "恢复默认失败：{err}；{}",
+                describe_native_always_on_top(&app)
+            ));
+            return Ok(SaveOutcome {
+                ok: false,
+                errors,
+                settings: previous,
+                config_path,
+            });
+        }
     }
+
+    if let Err(err) =
+        hotkeys::register_hotkeys(&app, &settings.shortcuts, Some(&previous.shortcuts))
+    {
+        errors.push(format!("恢复默认失败：{err}"));
+        if always_on_top_changed {
+            if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
+                let note = format!(
+                    "置顶回滚失败：{rollback}；{}",
+                    describe_native_always_on_top(&app)
+                );
+                state.store.log(&note);
+                errors.push(note);
+            }
+        }
+        return Ok(SaveOutcome {
+            ok: false,
+            errors,
+            settings: previous,
+            config_path,
+        });
+    }
+
+    if let Err(err) = state.store.save(&settings) {
+        errors.push(format!("恢复默认失败：{err}"));
+        if let Err(rollback) = hotkeys::register_hotkeys(&app, &previous.shortcuts, None) {
+            let note = format!("快捷键回滚失败：{rollback}");
+            state.store.log(&note);
+            errors.push(note);
+        }
+        if always_on_top_changed {
+            if let Err(rollback) = apply_always_on_top(&app, previous.window.always_on_top) {
+                let note = format!(
+                    "置顶回滚失败：{rollback}；{}",
+                    describe_native_always_on_top(&app)
+                );
+                state.store.log(&note);
+                errors.push(note);
+            }
+        }
+        return Ok(SaveOutcome {
+            ok: false,
+            errors,
+            settings: previous,
+            config_path,
+        });
+    }
+
     *state.settings.lock().unwrap() = settings.clone();
     window_control::set_fixed(settings.window.fixed);
     apply_reading(&app, &settings.reading);
@@ -474,7 +691,7 @@ fn reset_defaults(app: AppHandle, state: State<AppState>) -> Result<SaveOutcome,
         ok: true,
         errors: Vec::new(),
         settings,
-        config_path: state.store.config_path().to_string_lossy().to_string(),
+        config_path,
     })
 }
 
@@ -507,7 +724,20 @@ fn window_state(app: AppHandle) -> Result<serde_json::Value, String> {
         .ok_or_else(|| "main window not found".to_string())?;
     let (x, y, width, height) =
         geometry::current_window_rect(&main).ok_or_else(|| "window rect unavailable".to_string())?;
-    let fixed = app.state::<AppState>().settings.lock().unwrap().window.fixed;
+    let app_state = app.state::<AppState>();
+    let (fixed, always_on_top) = {
+        let guard = app_state.settings.lock().unwrap();
+        (guard.window.fixed, guard.window.always_on_top)
+    };
+    // Diagnostic only: report the real native bit instead of echoing the
+    // preference.  A failed query is exposed as null + error, never as false.
+    let (native_always_on_top, native_always_on_top_error) = match main.is_always_on_top() {
+        Ok(value) => (serde_json::Value::Bool(value), serde_json::Value::Null),
+        Err(err) => (
+            serde_json::Value::Null,
+            serde_json::Value::String(format!("无法读取窗口置顶状态：{err}")),
+        ),
+    };
     let monitor = main
         .current_monitor()
         .ok()
@@ -533,6 +763,9 @@ fn window_state(app: AppHandle) -> Result<serde_json::Value, String> {
         "height": height,
         "fixed": fixed,
         "nativeFixed": window_control::is_fixed(),
+        "alwaysOnTop": always_on_top,
+        "nativeAlwaysOnTop": native_always_on_top,
+        "nativeAlwaysOnTopError": native_always_on_top_error,
         "monitor": monitor,
     }))
 }
@@ -560,6 +793,7 @@ fn run_selftest(app: AppHandle, out_path: PathBuf) {
             let size = w.outer_size().ok()?;
             Some((pos.x, pos.y, size.width, size.height))
         });
+        let native_top_before = main.as_ref().and_then(|w| w.is_always_on_top().ok());
 
         hide_all(&app);
         std::thread::sleep(Duration::from_millis(500));
@@ -571,6 +805,7 @@ fn run_selftest(app: AppHandle, out_path: PathBuf) {
             .as_ref()
             .and_then(|w| w.is_visible().ok())
             .unwrap_or(true);
+        let native_top_hidden = main.as_ref().and_then(|w| w.is_always_on_top().ok());
 
         show_restore(&app);
         std::thread::sleep(Duration::from_millis(500));
@@ -587,12 +822,16 @@ fn run_selftest(app: AppHandle, out_path: PathBuf) {
             let size = w.outer_size().ok()?;
             Some((pos.x, pos.y, size.width, size.height))
         });
+        let native_top_restored = main.as_ref().and_then(|w| w.is_always_on_top().ok());
 
         let state = app.state::<AppState>();
         let config_path = state.store.config_path().to_string_lossy().to_string();
         let config_exists = state.store.config_path().exists();
         let warnings = state.warnings.lock().unwrap().clone();
         let settings_snapshot = state.settings.lock().unwrap().clone();
+        // Read the native topmost bit at each step so the self-test proves the
+        // window state, not the stored preference.
+        let settings_native_top = settings.as_ref().and_then(|w| w.is_always_on_top().ok());
 
         let report = serde_json::json!({
             "version": PRODUCT_VERSION,
@@ -606,6 +845,11 @@ fn run_selftest(app: AppHandle, out_path: PathBuf) {
             "rectBefore": rect_before,
             "rectAfter": rect_after,
             "rectPreserved": rect_before == rect_after,
+            "alwaysOnTopPreference": settings_snapshot.window.always_on_top,
+            "nativeAlwaysOnTopBefore": native_top_before,
+            "nativeAlwaysOnTopHidden": native_top_hidden,
+            "nativeAlwaysOnTopRestored": native_top_restored,
+            "settingsNativeAlwaysOnTop": settings_native_top,
             "configPath": config_path,
             "configExists": config_exists,
             "warnings": warnings,

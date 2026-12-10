@@ -31,7 +31,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function defaultSettings(overrides = {}) {
   return {
     version: 2,
-    window: { x: 10, y: 20, width: 480, height: 800, fixed: false },
+    window: { x: 10, y: 20, width: 480, height: 800, fixed: false, alwaysOnTop: true },
     shortcuts: { boss: 'Alt+V', nextPage: 'Alt+C', prevPage: 'Alt+Z' },
     reading: {
       fontFamily: 'Microsoft YaHei',

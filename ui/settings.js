@@ -15,6 +15,9 @@
   let saveTimer = null;
   let recording = null;
   let busy = false;
+  // Set when a value changes while a save is in flight; the final value is
+  // submitted again afterwards instead of being dropped by the busy guard.
+  let dirty = false;
 
   const $ = (id) => document.getElementById(id);
   const versionLine = $('version-line');
@@ -36,6 +39,7 @@
     windowWidth: ['window', 'width'],
     windowHeight: ['window', 'height'],
     windowFixed: ['window', 'fixed'],
+    windowAlwaysOnTop: ['window', 'alwaysOnTop'],
     bossShortcut: ['shortcuts', 'boss'],
     nextPageShortcut: ['shortcuts', 'nextPage'],
     prevPageShortcut: ['shortcuts', 'prevPage'],
@@ -145,6 +149,9 @@
     $('windowWidth').value = w.width;
     $('windowHeight').value = w.height;
     $('windowFixed').checked = !!w.fixed;
+    // Older configs have no field at all; the backend normalizes a missing
+    // window.alwaysOnTop to the documented default (enabled).
+    $('windowAlwaysOnTop').checked = w.alwaysOnTop !== false;
     applyFixedUi(w.fixed);
     $('bossShortcut').value = s.boss;
     $('nextPageShortcut').value = s.nextPage;
@@ -170,6 +177,7 @@
         return el.value.trim();
       case 'hideToolbar':
       case 'windowFixed':
+      case 'windowAlwaysOnTop':
         return el.checked;
       case 'backgroundOpacity':
         return opacityFromTransparency(el.value);
@@ -187,34 +195,57 @@
     const path = FIELD_PATHS[id];
     if (!path) return;
     setPath(current.settings, path, value);
+    dirty = true;
     status('应用中…');
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, immediate ? 0 : 320);
   }
 
   async function saveNow() {
-    if (!current || busy) return;
+    if (!current) return;
+    if (busy) {
+      // A save is in flight; keep the newest values for a follow-up request
+      // instead of dropping them on the busy guard.
+      dirty = true;
+      return;
+    }
     busy = true;
+    dirty = false;
     try {
       const outcome = await invoke('save_settings', { settings: current.settings });
       if (outcome && outcome.ok) {
-        current.settings = outcome.settings;
-        showErrors([]);
-        applyFixedUi(current.settings.window.fixed);
-        status('已保存');
-        $('backgroundOpacityValue').textContent =
-          transparencyPercent(current.settings.reading.backgroundOpacity) + '%';
+        if (!dirty) {
+          current.settings = outcome.settings;
+          showErrors([]);
+          applyFixedUi(current.settings.window.fixed);
+          status('已保存');
+          $('backgroundOpacityValue').textContent =
+            transparencyPercent(current.settings.reading.backgroundOpacity) + '%';
+        } else {
+          // Newer local edits are already queued; do not overwrite them with
+          // the response of the older request.
+          status('应用中…');
+        }
       } else if (outcome) {
+        const changedWhileSaving = dirty;
         showErrors(outcome.errors || ['保存失败']);
         status('未保存', true);
-        current.settings = outcome.settings || current.settings;
-        render();
+        // Roll the form back only when nothing changed during the request;
+        // otherwise the queued final value is submitted next.
+        if (!changedWhileSaving) {
+          current.settings = outcome.settings || current.settings;
+          render();
+        }
       }
     } catch (error) {
       showErrors([String(error && error.message ? error.message : error)]);
       status('保存失败', true);
     } finally {
       busy = false;
+      if (dirty) {
+        dirty = false;
+        saveNow();
+      }
     }
   }
 
@@ -238,14 +269,17 @@
   }
 
   // Live application for sliders / colours; committed values for text inputs.
-  const liveIds = ['backgroundOpacity', 'textColor', 'backgroundColor', 'hideToolbar', 'windowFixed'];
+  const liveIds = [
+    'backgroundOpacity', 'textColor', 'backgroundColor', 'hideToolbar',
+    'windowFixed', 'windowAlwaysOnTop',
+  ];
   for (const id of liveIds) {
     const el = $(id);
     el.addEventListener('input', () => {
       if (id === 'backgroundOpacity') {
         $('backgroundOpacityValue').textContent = el.value + '%';
       }
-      commit(id, id === 'windowFixed');
+      commit(id, id === 'windowFixed' || id === 'windowAlwaysOnTop');
     });
   }
   for (const id of ['fontSize', 'lineHeight', 'letterSpacing', 'contentWidth', 'padding', 'windowWidth', 'windowHeight']) {
@@ -342,6 +376,11 @@
       } else {
         showErrors((outcome && outcome.errors) || ['恢复默认失败']);
         status('未恢复', true);
+        // The backend keeps the previous settings on failure; show those.
+        if (outcome && outcome.settings) {
+          current.settings = outcome.settings;
+          render();
+        }
       }
     } catch (error) {
       showErrors([String(error && error.message ? error.message : error)]);

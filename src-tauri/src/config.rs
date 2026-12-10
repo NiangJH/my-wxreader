@@ -45,6 +45,12 @@ pub struct WindowSettings {
     pub width: f64,
     pub height: f64,
     pub fixed: bool,
+    /// Keep the reading window above ordinary application windows.  Older
+    /// configs have no such key and must read as the documented default
+    /// (enabled); an explicit `false` stays the user's saved preference.
+    /// Fixed only restricts moving/resizing and never changes this value.
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
 }
 
 impl Default for WindowSettings {
@@ -55,6 +61,7 @@ impl Default for WindowSettings {
             width: 480.0,
             height: 800.0,
             fixed: false,
+            always_on_top: true,
         }
     }
 }
@@ -364,5 +371,65 @@ impl Store {
                 .unwrap_or(0);
             let _ = writeln!(f, "[{stamp}] {message}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_always_on_top_defaults_to_enabled() {
+        let json = r#"{"width":480.0,"height":800.0,"fixed":false}"#;
+        let window: WindowSettings = serde_json::from_str(json).unwrap();
+        assert!(window.always_on_top);
+    }
+
+    #[test]
+    fn explicit_always_on_top_false_is_kept() {
+        let json = r#"{"width":480.0,"height":800.0,"fixed":false,"alwaysOnTop":false}"#;
+        let window: WindowSettings = serde_json::from_str(json).unwrap();
+        assert!(!window.always_on_top);
+    }
+
+    #[test]
+    fn window_settings_default_enables_always_on_top() {
+        assert!(WindowSettings::default().always_on_top);
+        assert!(Settings::default().window.always_on_top);
+    }
+
+    #[test]
+    fn always_on_top_uses_camel_case_key_and_round_trips() {
+        let settings = Settings::default();
+        let body = serde_json::to_string(&settings).unwrap();
+        assert!(body.contains("\"alwaysOnTop\":true"), "{body}");
+        let parsed: Settings = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn old_v2_config_without_the_field_reads_as_enabled() {
+        let json = r##"{
+            "version": 2,
+            "window": {"x": 10, "y": 20, "width": 480.0, "height": 800.0, "fixed": false},
+            "shortcuts": {"boss": "Alt+V", "nextPage": "Alt+C", "prevPage": "Alt+Z"},
+            "reading": {
+                "fontFamily": "Microsoft YaHei", "fontSize": 20.0,
+                "textColor": "#2B2B2B", "backgroundColor": "#F7F1E3",
+                "backgroundOpacity": 0.92, "lineHeight": 1.7,
+                "letterSpacing": 0.0, "contentWidth": 720.0,
+                "padding": 24.0, "hideToolbar": true
+            },
+            "ui": {"lastWarning": null}
+        }"##;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(settings.window.always_on_top);
+        assert_eq!(settings.version, 2);
+        assert!(validate(&settings).is_empty());
+    }
+
+    #[test]
+    fn config_version_stays_two_for_the_defaulted_field() {
+        assert_eq!(CONFIG_VERSION, 2);
     }
 }

@@ -73,6 +73,9 @@
     <section>
       <h2>窗口</h2>
       <label class="check">
+        <input id="windowAlwaysOnTop" type="checkbox" /> 窗口始终置顶（默认开启）；固定只限制移动/缩放
+      </label>
+      <label class="check">
         <input id="windowFixed" type="checkbox" /> 固定窗口（禁止本窗口移动/缩放，不改变置顶偏好）
       </label>
       <p class="hint" id="fixed-hint">未固定：可拖顶部小区域移动，拖四边/四角缩放。</p>
@@ -84,7 +87,7 @@
           <input id="windowHeight" type="number" min="240" max="1600" step="1" />
         </label>
       </div>
-      <p class="hint">窗口位置、尺寸和固定状态会随拖动/缩放自动保存，重启后恢复；固定时宽高不可编辑。</p>
+      <p class="hint">窗口位置、尺寸、固定和置顶状态会随修改自动保存，重启后恢复；固定时宽高不可编辑。</p>
     </section>
 
     <section>
