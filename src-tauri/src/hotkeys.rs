@@ -245,9 +245,12 @@ pub(crate) fn turn_page(app: &AppHandle, forward: bool) {
     if !main.is_visible().unwrap_or(false) {
         return;
     }
-    // The user-visible promise is "window has focus": do not page a background
-    // window while another application is in front.
-    if !main.is_focused().unwrap_or(false) {
+    // Page-turn keys are global: while the reader is on screen the user may be
+    // typing in another application, so focus must not gate paging.  A window
+    // the user cannot see (hidden by the boss key, or minimized) stays silent.
+    // Paging only evaluates page JavaScript and never calls set_focus, so it
+    // does not steal the active application's focus.
+    if main.is_minimized().unwrap_or(false) {
         return;
     }
     let js = format!(

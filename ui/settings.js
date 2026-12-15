@@ -15,9 +15,13 @@
   let saveTimer = null;
   let recording = null;
   let busy = false;
-  // Set when a value changes while a save is in flight; the final value is
+  // Each committed edit bumps this version.  A save captures the version and a
+  // snapshot before awaiting, so a response for an older version can never
+  // overwrite a newer edit; the follow-up save submits the newest snapshot.
+  let editRevision = 0;
+  // Set when a value changes while a save is in flight; the latest value is
   // submitted again afterwards instead of being dropped by the busy guard.
-  let dirty = false;
+  let savePending = false;
 
   const $ = (id) => document.getElementById(id);
   const versionLine = $('version-line');
@@ -195,7 +199,7 @@
     const path = FIELD_PATHS[id];
     if (!path) return;
     setPath(current.settings, path, value);
-    dirty = true;
+    editRevision += 1;
     status('应用中…');
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, immediate ? 0 : 320);
@@ -206,46 +210,44 @@
     if (busy) {
       // A save is in flight; keep the newest values for a follow-up request
       // instead of dropping them on the busy guard.
-      dirty = true;
+      savePending = true;
       return;
     }
+    savePending = false;
     busy = true;
-    dirty = false;
+    // Capture the version and a snapshot before awaiting.  A response for an
+    // older version must never overwrite edits made while it was in flight.
+    const revision = editRevision;
+    const snapshot = clone(current.settings);
     try {
-      const outcome = await invoke('save_settings', { settings: current.settings });
+      const outcome = await invoke('save_settings', { settings: snapshot });
+      if (revision !== editRevision) {
+        // Newer local edits are already queued; let that save decide the final
+        // status instead of reporting success for the stale snapshot.
+        return;
+      }
       if (outcome && outcome.ok) {
-        if (!dirty) {
-          current.settings = outcome.settings;
-          showErrors([]);
-          applyFixedUi(current.settings.window.fixed);
-          status('已保存');
-          $('backgroundOpacityValue').textContent =
-            transparencyPercent(current.settings.reading.backgroundOpacity) + '%';
-        } else {
-          // Newer local edits are already queued; do not overwrite them with
-          // the response of the older request.
-          status('应用中…');
-        }
+        current.settings = outcome.settings;
+        showErrors([]);
+        applyFixedUi(current.settings.window.fixed);
+        status('已保存');
+        $('backgroundOpacityValue').textContent =
+          transparencyPercent(current.settings.reading.backgroundOpacity) + '%';
       } else if (outcome) {
-        const changedWhileSaving = dirty;
         showErrors(outcome.errors || ['保存失败']);
         status('未保存', true);
-        // Roll the form back only when nothing changed during the request;
-        // otherwise the queued final value is submitted next.
-        if (!changedWhileSaving) {
-          current.settings = outcome.settings || current.settings;
-          render();
-        }
+        current.settings = outcome.settings || current.settings;
+        render();
+      } else {
+        showErrors(['保存失败：后端未返回结果']);
+        status('未保存', true);
       }
     } catch (error) {
       showErrors([String(error && error.message ? error.message : error)]);
       status('保存失败', true);
     } finally {
       busy = false;
-      if (dirty) {
-        dirty = false;
-        saveNow();
-      }
+      if (savePending) saveNow();
     }
   }
 

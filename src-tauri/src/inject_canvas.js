@@ -33,6 +33,24 @@
     return `${prefix}${Number(state.fontSize)}px ${quoteFamily(state.fontFamily)}`;
   }
 
+  let colorProbeContext = null;
+  function canonicalColor(value) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!text) return '';
+    try {
+      if (!colorProbeContext) {
+        const probe = document.createElement('canvas');
+        colorProbeContext = probe && probe.getContext ? probe.getContext('2d') : null;
+      }
+      if (!colorProbeContext) return text.toLowerCase();
+      colorProbeContext.fillStyle = '#000000';
+      colorProbeContext.fillStyle = text;
+      return String(colorProbeContext.fillStyle || '').toLowerCase();
+    } catch (_) {
+      return text.toLowerCase();
+    }
+  }
+
   function hookContext(ctx, canvas) {
     if (!ctx || hookedContexts.has(ctx)) return;
     hookedContexts.add(ctx);
@@ -42,6 +60,7 @@
     canvas.__wxrTextDrawsSinceClear = 0;
     canvas.__wxrImageDrawsSinceClear = 0;
     canvas.__wxrBackgroundFillHandled = false;
+    canvas.__wxrBackgroundFillColor = '';
     canvas.__wxrLayoutClamps = 0;
     canvas.__wxrClipActive = false;
     canvas.__wxrClipStack = [];
@@ -568,6 +587,7 @@
         canvas.__wxrTextDrawsSinceClear = 0;
         canvas.__wxrImageDrawsSinceClear = 0;
         canvas.__wxrBackgroundFillHandled = false;
+        canvas.__wxrBackgroundFillColor = '';
       }
       return origClearRect.call(ctx, x, y, w, h);
     };
@@ -581,23 +601,34 @@
     };
 
     // The reader paints its page background as a full-canvas fillRect.  Skip
-    // only the first qualifying fill after a full clear, before any text/image
-    // content, with an identity/scale translate transform and source-over.
-    // All uncertain cases fall back to the official drawing.
+    // the first qualifying fill after a full clear (before any text/image
+    // content) and later full repaints that use the same background colour;
+    // the latter happens when a reader repaints without clearing first.
+    // Transforms, clips, composites and image content always fall back to the
+    // official drawing.
     ctx.fillRect = function (x, y, w, h) {
       const reader = isReaderCanvas(canvas);
       const full = reader && coversCanvas(x, y, w, h);
+      if (!full) return origFillRect.call(ctx, x, y, w, h);
       const composite = String(ctx.globalCompositeOperation || 'source-over');
       const firstAfterClear = !canvas.__wxrBackgroundFillHandled;
       const noTextYet = Number(canvas.__wxrTextDrawsSinceClear || 0) === 0;
       const noImageYet = Number(canvas.__wxrImageDrawsSinceClear || 0) === 0;
-      if (full && !canvas.__wxrClipActive && firstAfterClear && noTextYet && noImageYet && composite === 'source-over') {
-        canvas.__wxrBackgroundFillHandled = true;
-        canvas.__wxrSkippedBackgroundFills =
-          Number(canvas.__wxrSkippedBackgroundFills || 0) + 1;
-        return;
+      if (!canvas.__wxrClipActive && composite === 'source-over' && noImageYet) {
+        const fillColor = canonicalColor(ctx.fillStyle);
+        const backgroundColor =
+          canvas.__wxrBackgroundFillColor || canonicalColor(state.backgroundColor);
+        const firstBackground = firstAfterClear && noTextYet;
+        const repaintOfBackground = !!fillColor && fillColor === backgroundColor;
+        if (firstBackground || repaintOfBackground) {
+          canvas.__wxrBackgroundFillHandled = true;
+          if (firstBackground) canvas.__wxrBackgroundFillColor = fillColor;
+          canvas.__wxrSkippedBackgroundFills =
+            Number(canvas.__wxrSkippedBackgroundFills || 0) + 1;
+          return;
+        }
       }
-      if (full) canvas.__wxrBackgroundFillHandled = true;
+      canvas.__wxrBackgroundFillHandled = true;
       return origFillRect.call(ctx, x, y, w, h);
     };
   }
