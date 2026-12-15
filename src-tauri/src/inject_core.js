@@ -353,6 +353,13 @@
       html.wxr-reader-active .reader_contentWrapper,
       html.wxr-reader-active .readerChapterContent,
       html.wxr-reader-active .readerChapterContentContainer,
+      /* 2.0.8+ reader shell: the real wrappers are snake_case, and both carry
+         an opaque theme background (#262628 / #1c1c1d).  Without these the
+         100% setting only made the injected layer transparent and exposed
+         this site surface, while 50%/0% masked it. */
+      html.wxr-reader-active .readerChapterContent_container,
+      html.wxr-reader-active .wr_horizontalReader_app_content,
+      html.wxr-reader-active .wr_verticalReader_app_content,
       html.wxr-reader-active .readerPage,
       html.wxr-reader-active .readerBackground,
       html.wxr-reader-active .readerBody,

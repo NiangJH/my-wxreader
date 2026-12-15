@@ -1,6 +1,6 @@
 {
   "name": "my-wxreader",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "private": true,
   "description": "Low-profile WeChat Reading desktop client for Windows",
   "license": "MIT",

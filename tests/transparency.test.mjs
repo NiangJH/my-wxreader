@@ -160,6 +160,16 @@ test('injected background layer uses stored opacity as alpha', () => {
   // reader pages; the reader-mode class is what gates this.
   const initialCss = dom.window.document.getElementById('wxr-style').textContent;
   assert.match(initialCss, /html\.wxr-reader-active body \{ background: transparent !important; \}/);
+  // The real 2.0.8+ reader shell uses snake_case wrappers whose theme
+  // background is opaque; they must be part of the cleared reader surface.
+  assert.ok(
+    initialCss.includes('html.wxr-reader-active .readerChapterContent_container'),
+    'reader shell container is cleared'
+  );
+  assert.ok(
+    initialCss.includes('html.wxr-reader-active .wr_horizontalReader_app_content'),
+    'horizontal reader app surface is cleared'
+  );
   assert.ok(initialCss.includes('background: rgba(247,241,227,0.92)'), initialCss);
 
   dom.window.__WXREADER_APPLY__({ backgroundColor: '#F7F1E3', backgroundOpacity: 0 });
